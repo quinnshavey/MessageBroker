@@ -35,7 +35,7 @@ bool socket_error(const char* operation) {
 	const int code = ::WSAGetLastError();
 	cerr << operation << " failed, (winsock error " << code << ")\n";
 #else
-	Perror(operation);
+	perror(operation);
 #endif
 	return false;
 }
@@ -122,7 +122,7 @@ bool approve_worker(Socket worker, const HashSet& allowed)
     return send_byte(worker, 'Y');
 }
 
-bool run_broker(Socket listener, const sockaddr* address, int length) {
+bool run_broker(Socket listener, const sockaddr* address, int length, const HashSet& allowed) {
     if (::bind(listener, address, length) != 0) return socket_error("bind");
     if (::listen(listener, 1) != 0) return socket_error("listen");
 
@@ -130,15 +130,24 @@ bool run_broker(Socket listener, const sockaddr* address, int length) {
     const Socket worker = ::accept(listener, nullptr, nullptr);
     if (worker == invalid_socket) return socket_error("accept");
 
-    const bool acknowledged = send_byte(worker, 'P') && expect_byte(worker, 'A');
+    const bool acknowledged = approve_worker(worker, allowed)
+                       && send_byte(worker, 'P')
+                       && expect_byte(worker, 'A');
     close_socket(worker);
     if (acknowledged) cout << "Broker received A (ACK)\n";
     return acknowledged;
 }
 
-bool run_worker(Socket broker, const sockaddr* address, int length) {
-    if (::connect(broker, address, length) != 0) return socket_error("connect");
-
+bool run_worker(Socket broker, const sockaddr* address, int length, uint32_t worker_hash) {
+    if (connect(broker, address, length) != 0) 
+    {
+    return socket_error("connect");
+    }
+    const uint32_t wire_hash = htonl(worker_hash); // htonl turns a 32-bit local byte order for an unsigned local int into network byte order
+    if (!send_all(broker, reinterpret_cast<const char*>(&wire_hash), hash_size)
+        || !expect_byte(broker, 'Y')) {
+        return false;
+    }
     if (!expect_byte(broker, 'P')) return false;
     cout << "Worker received P\n";
 
@@ -188,7 +197,7 @@ int main(int argc, char* argv[])
 
     sockaddr_in endpoint{};
     endpoint.sin_family = AF_INET;
-    endpoint.sin_port = htons(50555);
+    endpoint.sin_port = htons(50555); // htons turns a 16-bit local byte order into network byte order
     if (::inet_pton(AF_INET, argv[2], &endpoint.sin_addr) != 1) {
         cerr << "Expected a numeric IPv$ address\n";
         return 1;
@@ -216,7 +225,11 @@ int main(int argc, char* argv[])
         socket_error("socket");
     }
     else {
-        ok = role == "broker" ? run_broker(sock, address, length) : run_worker(sock, address, length);
+        if (role == "broker") {
+            ok = run_broker(sock, address, length, allowed);
+        } else {
+            ok = run_worker(sock, address, length, worker_hash);
+        }
         close_socket(sock);
     }
 #ifdef _WIN32
