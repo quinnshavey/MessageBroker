@@ -125,6 +125,9 @@
   <ItemGroup>
     <ClCompile Include="loopback_ack.cpp" />
   </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="xxhash.h" />
+  </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

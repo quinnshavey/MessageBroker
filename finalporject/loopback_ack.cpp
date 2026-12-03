@@ -1,6 +1,16 @@
 #include <cstdio>
 #include <iostream>
 #include <string>
+
+#include <charconv>
+#include <cstdint>
+#include <iomanip>
+#include <string_view>
+#include <unordered_set>
+
+#define XXH_INLINE_ALL
+#include "xxhash.h"
+
 using namespace std;
 
 #ifdef _WIN32
