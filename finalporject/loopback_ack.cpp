@@ -62,6 +62,15 @@ bool expect_byte(Socket sock, char expected) {
     return true;
 }
 
+using HashSet = std::unordered_set<uint32_t>;
+constexpr int hash_size = sizeof(uint32_t);
+
+// string view is a read_only string view that doesn't copy values
+bool parse_hash(string_view text, uint32_t& hash)
+{
+    if (text.size() )
+}
+
 bool run_broker(Socket listener, const sockaddr* address, int length) {
     if (::bind(listener, address, length) != 0) return socket_error("bind");
     if (::listen(listener, 1) != 0) return socket_error("listen");
