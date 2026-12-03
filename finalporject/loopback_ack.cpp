@@ -14,6 +14,7 @@
 using namespace std;
 
 #ifdef _WIN32
+#include <wS2tcpip.h>
 #include <WinSock2.h>
 #pragma comment(lib, "Ws2_32.lib")
 using Socket = SOCKET;
