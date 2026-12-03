@@ -61,6 +61,67 @@ bool expect_byte(Socket sock, char expected) {
     return true;
 }
 
+using HashSet = std::unordered_set<uint32_t>;
+constexpr int hash_size = sizeof(uint32_t);
+
+// string view is a read_only string view that doesn't copy values
+bool parse_hash(string_view text, uint32_t& hash)
+{
+    // the hashed value should be 8 characters long
+    if (text.size() != 8) return false;
+    // stores the end point of the text
+    const char* end = text.data() + text.size();
+    const auto result = from_chars(text.data(), end, hash, 16);
+    return result.ec == errc{} && result.ptr == end;
+}
+
+bool send_all(Socket sock, const char* bytes, int remaining)
+{
+    while (remaining > 0)
+    {
+        const auto sent = send(sock, bytes, remaining, 0);
+        if (sent < 0) return socket_error("send"); // report that there was an erroring sending
+        if (sent == 0) return false; // send_all is done with nothing sent
+        bytes += sent;
+        remaining -= static_cast<int>(sent);
+    }
+    return true;
+}
+
+bool recv_exact(Socket sock, char* bytes, int remaining)
+{
+    while (remaining > 0)
+    {
+        const auto received = recv(sock, bytes, remaining, 0);
+        if (received < 0) return socket_error("recv"); // report that there was an erroring receiving
+        if (received == 0) return false; // recv_exact is done with nothing received
+        bytes += received;
+        remaining -= static_cast<int>(received);
+    }
+    return true;
+}
+
+// approved workmen are not ashamed:
+bool approve_worker(Socket worker, const HashSet& allowed)
+{
+    uint32_t wire_hash{};
+    // reinterpret_cast changes how the compiler interprets an expression
+    if (!recv_exact(worker, reinterpret_cast<char*>(&wire_hash), hash_size))
+    {
+        cerr << "Could not read the full worker hash.\n";
+        return false;
+    }
+
+    if (allowed.count(ntohl(wire_hash)) == 0)
+    {
+        send_byte(worker, 'N');
+        cerr << "Worker hash rejected.\n";
+        return false;
+    }
+
+    return send_byte(worker, 'Y');
+}
+
 bool run_broker(Socket listener, const sockaddr* address, int length) {
     if (::bind(listener, address, length) != 0) return socket_error("bind");
     if (::listen(listener, 1) != 0) return socket_error("listen");
