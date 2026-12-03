@@ -143,6 +143,7 @@ bool run_worker(Socket broker, const sockaddr* address, int length, uint32_t wor
     {
     return socket_error("connect");
     }
+    // handshake happens AFTER connection, otherwise on successful connection, the broker waits for the hash while the worker waits for 'P'.
     const uint32_t wire_hash = htonl(worker_hash); // htonl turns a 32-bit local byte order for an unsigned local int into network byte order
     if (!send_all(broker, reinterpret_cast<const char*>(&wire_hash), hash_size)
         || !expect_byte(broker, 'Y')) {
