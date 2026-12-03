@@ -24,6 +24,7 @@ void close_socket(Socket sock) { ::closesocket(sock); }
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <arpa/inet.h>
 using Socket = int;
 constexpr Socket invalid_socket = -1;
 void close_socket(Socket sock) { ::close(sock); }
