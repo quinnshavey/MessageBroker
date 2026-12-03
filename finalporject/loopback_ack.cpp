@@ -10,11 +10,9 @@
 #define XXH_INLINE_ALL
 #include "xxhash.h"
 
-using namespace std;
-
 #ifdef _WIN32
-#include <wS2tcpip.h>
 #include <WinSock2.h>
+#include <WS2tcpip.h>
 #pragma comment(lib, "Ws2_32.lib")
 using Socket = SOCKET;
 constexpr Socket invalid_socket = INVALID_SOCKET;
@@ -29,6 +27,8 @@ using Socket = int;
 constexpr Socket invalid_socket = -1;
 void close_socket(Socket sock) { ::close(sock); }
 #endif
+
+using namespace std;
 
 bool socket_error(const char* operation) {
 #ifdef _WIN32
