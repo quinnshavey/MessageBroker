@@ -1,5 +1,5 @@
 ---
 triple:          'arm64-apple-darwin'
-binary-path:     '/Users/quinnshavey/Documents/scool/OperatingSystems/MessageBroker/finalporject/loopback_ack'
+binary-path:     'finalporject/loopback_ack'
 relocations:     []
 ...
