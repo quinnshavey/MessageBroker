@@ -122,7 +122,8 @@ bool approve_worker(Socket worker, const HashSet& allowed)
     return send_byte(worker, 'Y');
 }
 
-bool run_broker(Socket listener, const sockaddr* address, int length, const HashSet& allowed) {
+bool run_broker(Socket listener, const sockaddr* address, int length, const HashSet& allowed) 
+{
     if (::bind(listener, address, length) != 0) return socket_error("bind");
     if (::listen(listener, 1) != 0) return socket_error("listen");
 
@@ -145,8 +146,8 @@ bool run_worker(Socket broker, const sockaddr* address, int length, uint32_t wor
     }
     // handshake happens AFTER connection, otherwise on successful connection, the broker waits for the hash while the worker waits for 'P'.
     const uint32_t wire_hash = htonl(worker_hash); // htonl turns a 32-bit local byte order for an unsigned local int into network byte order
-    if (!send_all(broker, reinterpret_cast<const char*>(&wire_hash), hash_size)
-        || !expect_byte(broker, 'Y')) {
+    if (!send_all(broker, reinterpret_cast<const char*>(&wire_hash), hash_size) || !expect_byte(broker, 'Y')) 
+    {
         return false;
     }
     if (!expect_byte(broker, 'P')) return false;
@@ -159,18 +160,20 @@ bool run_worker(Socket broker, const sockaddr* address, int length, uint32_t wor
 
 int main(int argc, char* argv[])
 {
-    const string_view role = argc >= 2 ? argv[1] : "";
-    if (role == "hash" && argc == 3) {
+    const string_view role = argc >= 2 ? argv[1] : ""; // extracts the command in terminal for our role, storing an empty string if nothing was passed
+    if (role == "hash" && argc == 3) // hashes if asked to hash instead of being given a role in terminal usage
+    {
 		const string_view token = argv[2];
 		const auto hash = XXH32(token.data(), token.size(), 0);
 		cout << hex << setfill('0') << setw(8) << hash << endl;
         return 0;
     }
+    const bool is_broker = role == "broker" && (argc == 2 || argc >= 4);
+    const bool is_worker = role == "worker" && (argc == 3 || argc == 4);
+    const bool prompt_for_password = argc < 4;
 
-    const bool is_broker = role == "broker" && argc >= 4;
-	const bool is_worker = role == "worker" && argc == 4;
-
-    if (!is_broker && !is_worker) {
+    if (!is_broker && !is_worker) 
+    {
         cerr << "Usage:\n"
              << " loopback_ack hash (string to be hashed)\n"
              << " loopback_ack broker <ip-to-be-bound> <hash> [<other-hashs>...]\n"
@@ -180,27 +183,71 @@ int main(int argc, char* argv[])
 
     HashSet allowed;
     uint32_t worker_hash{};
-    for (int i = 3; i < argc; i++) {
-        uint32_t hash{};
-        if (!parse_hash(argv[i], hash)) {
-            cerr << "Expected exactly eight hexadecimals and received not that amount\n";
+
+    // easy password method: put in a text password, and have broker and worker hash that password in the background
+    if (prompt_for_password)
+    {
+        cout << "Shared password: " << flush;
+
+        string password;
+        // input sanitation
+        if (!getline(cin, password) || password.empty()) 
+        {
+            cerr << "Enter a non-empty shared password.\n";
+            // try again, user!
             return 1;
         }
 
-        if (is_broker) {
+        // hashes for you
+        const uint32_t hash = XXH32(password.data(), password.size(), 0);
+        // uses hash in whatever way this role is supposed to
+        if (is_broker) 
+        {
             allowed.insert(hash);
-
-        }
-        else {
+        } 
+        else 
+        {
             worker_hash = hash;
         }
     }
+    // og password method: run the hash command, and then both broker and worker input that hash
+    else 
+    {
+        for (int i = 3; i < argc; i++) 
+        {
+            uint32_t hash{};
+            if (!parse_hash(argv[i], hash)) 
+            {
+                cerr << "Expected exactly eight hexadecimals and DID NOT receive that amount. try again chud\n";
+                return 1;
+            }
 
-    sockaddr_in endpoint{};
-    endpoint.sin_family = AF_INET;
+            if (is_broker) 
+            {
+                allowed.insert(hash);
+            }
+            else 
+            {
+                worker_hash = hash;
+            }
+        }
+    }
+
+    
+    
+
+    sockaddr_in endpoint{}; // declares an address structure for our ipv4 data, which is where we are going to store our address, 
+    // so the user doesn't have to find their ip on the same computer running this code.
+    
+    endpoint.sin_family = AF_INET; // configures that structure to use ipv4 specifically (sockaddr_in can do other things too)
     endpoint.sin_port = htons(50555); // htons turns a 16-bit local byte order into network byte order
-    if (::inet_pton(AF_INET, argv[2], &endpoint.sin_addr) != 1) {
-        cerr << "Expected a numeric IPv$ address\n";
+    if (is_broker && prompt_for_password) 
+    {
+    endpoint.sin_addr.s_addr = htonl(INADDR_ANY); // finds our ips
+    }
+    else if (::inet_pton(AF_INET, argv[2], &endpoint.sin_addr) != 1) 
+    {
+        cerr << "Expected a numeric IPv4 address.\n";
         return 1;
     }
  
