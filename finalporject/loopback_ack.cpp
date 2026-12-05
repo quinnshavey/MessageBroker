@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <iostream>
 #include <string>
+#include <fstream>
 #include <charconv>
 #include <cstdint>
 #include <iomanip>
@@ -101,6 +102,39 @@ bool recv_exact(Socket sock, char* bytes, int remaining)
     return true;
 }
 
+constexpr uint32_t max_message_bytes = 64 * 1024;
+constexpr int length_size = sizeof(uint32_t);
+
+bool load_message(string_view mode, const char* value, string& message) {
+    if (mode == "--message") {
+        message = value;
+    } else if (mode == "--file") {
+        ifstream input(value, ios::binary);
+        if (!input) {
+            cerr << "Cannot open message file: " << value << endl;
+            return false;
+        }
+
+        message.resize(max_message_bytes + 1);
+        input.read(message.data(), static_cast<streamsize>(message.size()));
+        if (input.bad() || (input.fail() && !input.eof())) {
+            cerr << "Cannot read message file: " << value << endl;
+            return false;
+        }
+        message.resize(static_cast<size_t>(input.gcount()));
+    } else {
+        cerr << "Use --message or --file.\n";
+        return false;
+    }
+
+    if (message.size() > max_message_bytes) {
+        cerr << "Message exceeds 64 KiB.\n";
+        return false;
+    }
+
+    return true;
+}
+
 // approved workmen are not ashamed:
 bool approve_worker(Socket worker, const HashSet& allowed)
 {
@@ -122,7 +156,34 @@ bool approve_worker(Socket worker, const HashSet& allowed)
     return send_byte(worker, 'Y');
 }
 
-bool run_broker(Socket listener, const sockaddr* address, int length, const HashSet& allowed) {
+bool send_message(Socket sock, string_view message) {
+    const uint32_t wire_size = htonl(static_cast<uint32_t>(message.size()));
+    return send_all(sock, reinterpret_cast<const char*>(&wire_size), length_size) && send_all(sock, message.data(), static_cast<int>(message.size()));
+    
+}
+
+bool recv_message(Socket sock, string& message) {
+    uint32_t wire_size{};
+    if (!recv_exact(sock, reinterpret_cast<char*>(&wire_size), length_size)) {
+        cerr << "Incomplete message length.\n";
+        return false;
+    }
+
+    const uint32_t size = ntohl(wire_size);
+    if (size > max_message_bytes) {
+        cerr << "Message exceeds 64 KiB.\n";
+        return false;
+    }
+
+    message.resize(size);
+    if (!recv_exact(sock, message.data(), static_cast<int>(size))) {
+        cerr << "Incomplete message body.\n";
+        return false;
+    }
+    return true;
+}
+
+bool run_broker(Socket listener, const sockaddr* address, int length, const HashSet& allowed, string_view message) {
     if (::bind(listener, address, length) != 0) return socket_error("bind");
     if (::listen(listener, 1) != 0) return socket_error("listen");
 
@@ -131,7 +192,7 @@ bool run_broker(Socket listener, const sockaddr* address, int length, const Hash
     if (worker == invalid_socket) return socket_error("accept");
 
     const bool acknowledged = approve_worker(worker, allowed)
-                       && send_byte(worker, 'P')
+                       && send_message(worker, message)
                        && expect_byte(worker, 'A');
     close_socket(worker);
     if (acknowledged) cout << "Broker received A (ACK)\n";
@@ -149,8 +210,10 @@ bool run_worker(Socket broker, const sockaddr* address, int length, uint32_t wor
         || !expect_byte(broker, 'Y')) {
         return false;
     }
-    if (!expect_byte(broker, 'P')) return false;
-    cout << "Worker received P\n";
+    string message;
+    if (!recv_message(broker, message)) return false;
+
+    cout << "Worker received " << message.size() << " bytes:\n" << message << "\n";
 
     if (!send_byte(broker, 'A')) return false;
     cout << "Worker sent A (ACK)\n";
@@ -159,7 +222,7 @@ bool run_worker(Socket broker, const sockaddr* address, int length, uint32_t wor
 
 int main(int argc, char* argv[])
 {
-    const string_view role = argc >= 2 ? argv[1] : "";
+    const string_view role = argc >= 6 ? argv[1] : "";
     if (role == "hash" && argc == 3) {
 		const string_view token = argv[2];
 		const auto hash = XXH32(token.data(), token.size(), 0);
@@ -178,9 +241,12 @@ int main(int argc, char* argv[])
         return 1;
 	}
 
+    string message;
+    if (is_broker && !load_message(argv[3], argv[4], message)) return 1;
+
     HashSet allowed;
     uint32_t worker_hash{};
-    for (int i = 3; i < argc; i++) {
+    for (int i = is_broker ? 5 : 3; i < argc; i++) {
         uint32_t hash{};
         if (!parse_hash(argv[i], hash)) {
             cerr << "Expected exactly eight hexadecimals and received not that amount\n";
@@ -227,7 +293,7 @@ int main(int argc, char* argv[])
     }
     else {
         if (role == "broker") {
-            ok = run_broker(sock, address, length, allowed);
+            ok = run_broker(sock, address, length, allowed, message);
         } else {
             ok = run_worker(sock, address, length, worker_hash);
         }
