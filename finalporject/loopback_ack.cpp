@@ -14,12 +14,16 @@
 
 #ifdef _WIN32
 #include <WinSock2.h>
+#include <iphlpapi.h>
+#pragma comment(lib, "Iphlpapi.lib")
 #include <WS2tcpip.h>
 #pragma comment(lib, "Ws2_32.lib")
 using Socket = SOCKET;
 constexpr Socket invalid_socket = INVALID_SOCKET;
 void close_socket(Socket sock) { ::closesocket(sock); }
 #else
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <csignal>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -196,11 +200,61 @@ bool recv_message(Socket sock, string& message) {
     return true;
 }
 
+void print_broker_addresses(const in_addr& bound_ip) {
+    bool printed = false;
+
+    const auto print_ip = [&](const in_addr& ip) {
+        char text[INET_ADDRSTRLEN]{};
+        if (::inet_ntop(AF_INET, &ip, text, sizeof(text))) {
+            cout << "Worker IPv4: " << text << "\n";
+            printed = true;
+        }
+    };
+
+    if (bound_ip.s_addr != htonl(INADDR_ANY)) {
+        print_ip(bound_ip);
+        return;
+    }
+
+#ifdef _WIN32
+    PMIB_UNICASTIPADDRESS_TABLE table = nullptr;
+    if (::GetUnicastIpAddressTable(AF_INET, &table) == NO_ERROR) {
+        for (ULONG i = 0; i < table->NumEntries; ++i) {
+            const auto& row = table->Table[i];
+            const auto& ip = row.Address.Ipv4.sin_addr;
+            if (row.DadState == IpDadStatePreferred && (ntohl(ip.s_addr) >> 24) != 127) {
+                print_ip(ip);
+            }
+        }
+        ::FreeMibTable(table);
+    }
+#else
+    ifaddrs* interfaces = nullptr;
+    if (::getifaddrs(&interfaces) == 0) {
+        for (auto* iface = interfaces; iface; iface = iface->ifa_next) {
+            if (iface->ifa_addr && iface->ifa_addr->sa_family == AF_INET && (iface->ifa_flags & IFF_UP) && !(iface->ifa_flags & IFF_LOOPBACK)) {
+                const auto* address = reinterpret_cast<const sockaddr_in*>(iface->ifa_addr);
+                print_ip(address->sin_addr);
+            }
+        }
+        ::freeifaddrs(interfaces);
+    }
+#endif
+    
+    if (!printed) {
+        cout << "No LAN IPv4 address found. For a same-computer test, use 127.0.0.1\n";
+    }
+}
+
+
 bool run_broker(Socket listener, const sockaddr* address, int length,
                 const HashSet& allowed, const optional<string>& message)
 {
     if (::bind(listener, address, length) != 0) return socket_error("bind");
     if (::listen(listener, 1) != 0) return socket_error("listen");
+
+    const auto* ipv4 = reinterpret_cast<const sockaddr_in*>(address);
+    print_broker_addresses(ipv4->sin_addr);
 
     cout << "Broker waiting for a worker..." << endl;
     const Socket worker = ::accept(listener, nullptr, nullptr);
@@ -245,16 +299,22 @@ int main(int argc, char* argv[])
 		cout << hex << setfill('0') << setw(8) << hash << endl;
         return 0;
     }
-    const bool is_broker = role == "broker";
-    const bool is_worker = role == "worker";
+    const string_view message_option = role == "broker" && argc >= 4 ? argv[3] : "";
+    const bool has_message = message_option == "--message" || message_option == "--file";
+    const int first_hash = has_message ? 5 : 3;
+    const bool is_broker = role == "broker" && (argc == 2 || argc > first_hash);
+    const bool is_worker = role == "worker" && (argc == 3 || argc == 4);
+    const bool prompt_for_password = argc < 4;
 
     const auto usage = [] // essentially a help command for usage of the program, output when things aren't used correctly
     {
         cerr << "Usage:\n"
-             << " loopback_ack hash <text>\n"
-             << " loopback_ack broker [password] [--bind-ip <ipv4>]\n"
-             << "     [--message <text> | --file <path>] [--hash <hex> ...]\n"
-             << " loopback_ack worker <broker-ip> [password | --hash <hex>]\n";
+             << " loopback_ack hash (string to be hashed)\n"
+             << " loopback_ack broker\n"
+             << " loopback_ack broker <bind-ip> <hash> [<hash> ...]\n"
+             << " loopback_ack broker <bind-ip> --message <text> <hash> [<hash> ...]\n"
+             << " loopback_ack broker <bind-ip> --file <path> <hash> [<hash> ...]\n"
+             << " loopback_ack worker <broker-ip> [<worker-hash>]\n";
         return 1;
     };
 
@@ -265,11 +325,15 @@ int main(int argc, char* argv[])
     const char* ip = is_worker ? argv[2] : nullptr; // if its a worker, use the ip passed to it for ip, otherwise null
     int next = is_worker ? 3 : 2; // keep working through arguments of terminal command, next on 3 if its a worker, or 2 if its not
 
+    optional<string> message;
+    if (has_message && !load_message(message_option, argv[4], message.emplace())) return 1;
+
     HashSet allowed;
     uint32_t worker_hash{};
     bool has_password = false;
     optional<string> message;
 
+    // In prompt mode, both sides hash the shared password locally.
     const auto set_hash = [&](uint32_t hash)
     {
         //assign hashes appropriately based on role
@@ -289,7 +353,7 @@ int main(int argc, char* argv[])
         const string_view password = argv[next++];
         if (password.empty())
         {
-            cerr << "Empty a non-empty shared password.\n";
+            cerr << "Enter a non-empty shared password.\n";
             return 1;
         }
         set_hash(XXH32(password.data(), password.size(), 0));
@@ -309,7 +373,11 @@ int main(int argc, char* argv[])
         {
             if (!load_message(option, value, message.emplace())) return 1; // and there is no message to load, try again
         }
-        else if (option == "--hash" && (is_broker || !has_password))
+    }
+    // og password method: run the hash command, and then both broker and worker input that hash
+    else 
+    {
+        for (int i = first_hash; i < argc; i++)
         {
             uint32_t hash{};
             if (!parse_hash(value, hash))

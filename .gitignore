@@ -3,6 +3,11 @@
 ##
 ## Get latest from https://github.com/github/gitignore/blob/master/VisualStudio.gitignore
 
+
+finalporject/loopback_ack
+finalporject/loopback_ack.dSYM/Contents/Resources/DWARF/loopback_ack
+finalporject/loopback_ack.dSYM/Contents/Resources/Relocations/aarch64/loopback_ack.yml
+
 # User-specific files
 *.rsuser
 *.suo
