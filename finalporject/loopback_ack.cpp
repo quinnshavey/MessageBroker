@@ -14,12 +14,16 @@
 
 #ifdef _WIN32
 #include <WinSock2.h>
+#include <iphlpapi.h>
+#pragma comment(lib, "Iphlpapi.lib")
 #include <WS2tcpip.h>
 #pragma comment(lib, "Ws2_32.lib")
 using Socket = SOCKET;
 constexpr Socket invalid_socket = INVALID_SOCKET;
 void close_socket(Socket sock) { ::closesocket(sock); }
 #else
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <csignal>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -196,11 +200,61 @@ bool recv_message(Socket sock, string& message) {
     return true;
 }
 
+void print_broker_addresses(const in_addr& bound_ip) {
+    bool printed = false;
+
+    const auto print_ip = [&](const in_addr& ip) {
+        char text[INET_ADDRSTRLEN]{};
+        if (::inet_ntop(AF_INET, &ip, text, sizeof(text))) {
+            cout << "Worker IPv4: " << text << "\n";
+            printed = true;
+        }
+    };
+
+    if (bound_ip.s_addr != htonl(INADDR_ANY)) {
+        print_ip(bound_ip);
+        return;
+    }
+
+#ifdef _WIN32
+    PMIB_UNICASTIPADDRESS_TABLE table = nullptr;
+    if (::GetUnicastIpAddressTable(AF_INET, &table) == NO_ERROR) {
+        for (ULONG i = 0; i < table->NumEntries; ++i) {
+            const auto& row = table->Table[i];
+            const auto& ip = row.Address.Ipv4.sin_addr;
+            if (row.DadState == IpDadStatePreferred && (ntohl(ip.s_addr) >> 24) != 127) {
+                print_ip(ip);
+            }
+        }
+        ::FreeMibTable(table);
+    }
+#else
+    ifaddrs* interfaces = nullptr;
+    if (::getifaddrs(&interfaces) == 0) {
+        for (auto* iface = interfaces; iface; iface = iface->ifa_next) {
+            if (iface->ifa_addr && iface->ifa_addr->sa_family == AF_INET && (iface->ifa_flags & IFF_UP) && !(iface->ifa_flags & IFF_LOOPBACK)) {
+                const auto* address = reinterpret_cast<const sockaddr_in*>(iface->ifa_addr);
+                print_ip(address->sin_addr);
+            }
+        }
+        ::freeifaddrs(interfaces);
+    }
+#endif
+    
+    if (!printed) {
+        cout << "No LAN IPv4 address found. For a same-computer test, use 127.0.0.1\n";
+    }
+}
+
+
 bool run_broker(Socket listener, const sockaddr* address, int length,
                 const HashSet& allowed, const optional<string>& message)
 {
     if (::bind(listener, address, length) != 0) return socket_error("bind");
     if (::listen(listener, 1) != 0) return socket_error("listen");
+
+    const auto* ipv4 = reinterpret_cast<const sockaddr_in*>(address);
+    print_broker_addresses(ipv4->sin_addr);
 
     cout << "Broker waiting for a worker..." << endl;
     const Socket worker = ::accept(listener, nullptr, nullptr);
