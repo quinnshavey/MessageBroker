@@ -299,22 +299,16 @@ int main(int argc, char* argv[])
 		cout << hex << setfill('0') << setw(8) << hash << endl;
         return 0;
     }
-    const string_view message_option = role == "broker" && argc >= 4 ? argv[3] : "";
-    const bool has_message = message_option == "--message" || message_option == "--file";
-    const int first_hash = has_message ? 5 : 3;
-    const bool is_broker = role == "broker" && (argc == 2 || argc > first_hash);
-    const bool is_worker = role == "worker" && (argc == 3 || argc == 4);
-    const bool prompt_for_password = argc < 4;
+    const bool is_broker = role == "broker";
+    const bool is_worker = role == "worker";
 
     const auto usage = [] // essentially a help command for usage of the program, output when things aren't used correctly
     {
         cerr << "Usage:\n"
-             << " loopback_ack hash (string to be hashed)\n"
-             << " loopback_ack broker\n"
-             << " loopback_ack broker <bind-ip> <hash> [<hash> ...]\n"
-             << " loopback_ack broker <bind-ip> --message <text> <hash> [<hash> ...]\n"
-             << " loopback_ack broker <bind-ip> --file <path> <hash> [<hash> ...]\n"
-             << " loopback_ack worker <broker-ip> [<worker-hash>]\n";
+             << " loopback_ack hash <text>\n"
+             << " loopback_ack broker [password] [--bind-ip <ipv4>]\n"
+             << "     [--message <text> | --file <path>] [--hash <hex> ...]\n"
+             << " loopback_ack worker <broker-ip> [password | --hash <hex>]\n";
         return 1;
     };
 
@@ -325,15 +319,11 @@ int main(int argc, char* argv[])
     const char* ip = is_worker ? argv[2] : nullptr; // if its a worker, use the ip passed to it for ip, otherwise null
     int next = is_worker ? 3 : 2; // keep working through arguments of terminal command, next on 3 if its a worker, or 2 if its not
 
-    optional<string> message;
-    if (has_message && !load_message(message_option, argv[4], message.emplace())) return 1;
-
     HashSet allowed;
     uint32_t worker_hash{};
     bool has_password = false;
     optional<string> message;
 
-    // In prompt mode, both sides hash the shared password locally.
     const auto set_hash = [&](uint32_t hash)
     {
         //assign hashes appropriately based on role
@@ -353,7 +343,7 @@ int main(int argc, char* argv[])
         const string_view password = argv[next++];
         if (password.empty())
         {
-            cerr << "Enter a non-empty shared password.\n";
+            cerr << "Empty a non-empty shared password.\n";
             return 1;
         }
         set_hash(XXH32(password.data(), password.size(), 0));
@@ -373,11 +363,7 @@ int main(int argc, char* argv[])
         {
             if (!load_message(option, value, message.emplace())) return 1; // and there is no message to load, try again
         }
-    }
-    // og password method: run the hash command, and then both broker and worker input that hash
-    else 
-    {
-        for (int i = first_hash; i < argc; i++)
+        else if (option == "--hash" && (is_broker || !has_password))
         {
             uint32_t hash{};
             if (!parse_hash(value, hash))
@@ -452,4 +438,3 @@ int main(int argc, char* argv[])
 #endif
     return ok ? 0 : 1;
 }
-
