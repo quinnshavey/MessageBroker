@@ -14,9 +14,9 @@
 
 #ifdef _WIN32
 #include <WinSock2.h>
+#include <WS2tcpip.h>
 #include <iphlpapi.h>
 #pragma comment(lib, "Iphlpapi.lib")
-#include <WS2tcpip.h>
 #pragma comment(lib, "Ws2_32.lib")
 using Socket = SOCKET;
 constexpr Socket invalid_socket = INVALID_SOCKET;
