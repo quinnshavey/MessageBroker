@@ -306,7 +306,7 @@ int main(int argc, char* argv[])
     const bool is_worker = role == "worker" && (argc == 3 || argc == 4);
     const bool prompt_for_password = argc < 4;
 
-    if (!is_broker && !is_worker) 
+    const auto usage = [] // essentially a help command for usage of the program, output when things aren't used correctly
     {
         cerr << "Usage:\n"
              << " loopback_ack hash (string to be hashed)\n"
@@ -316,37 +316,62 @@ int main(int argc, char* argv[])
              << " loopback_ack broker <bind-ip> --file <path> <hash> [<hash> ...]\n"
              << " loopback_ack worker <broker-ip> [<worker-hash>]\n";
         return 1;
-	}
+    };
+
+    if (!is_broker && (!is_worker || argc < 3)) return usage(); // if used incorrectly, show them how to use it
+ 
+    // the worker's first argument is the broker IP
+    // the broker only gets an IP if you specify --bind-ip, otherwise it just works on all open ports, which are printed so the worker is able to be set up through one of those ports
+    const char* ip = is_worker ? argv[2] : nullptr; // if its a worker, use the ip passed to it for ip, otherwise null
+    int next = is_worker ? 3 : 2; // keep working through arguments of terminal command, next on 3 if its a worker, or 2 if its not
 
     optional<string> message;
     if (has_message && !load_message(message_option, argv[4], message.emplace())) return 1;
 
     HashSet allowed;
     uint32_t worker_hash{};
+    bool has_password = false;
+    optional<string> message;
 
     // In prompt mode, both sides hash the shared password locally.
-    if (prompt_for_password)
+    const auto set_hash = [&](uint32_t hash)
     {
-        cout << "Shared password: " << flush;
+        //assign hashes appropriately based on role
+        if (is_broker)
+        {
+            allowed.insert(hash);
+        }
+        else
+        {
+            worker_hash = hash;
+        }
+        has_password = true;
+    };
 
-        string password;
-        // input sanitation
-        if (!getline(cin, password) || password.empty()) 
+    if (next < argc && string_view(argv[next]).substr(0,2) != "--") //processes command
+    {
+        const string_view password = argv[next++];
+        if (password.empty())
         {
             cerr << "Enter a non-empty shared password.\n";
             return 1;
         }
+        set_hash(XXH32(password.data(), password.size(), 0));
+    }
 
-        // hashes for you
-        const uint32_t hash = XXH32(password.data(), password.size(), 0);
-        // uses hash in whatever way this role is supposed to
-        if (is_broker) 
+    while (next < argc)
+    {
+        const string_view option = argv[next++];
+        if (next == argc) return usage();
+        const char* value = argv[next++];
+
+        if (is_broker && option == "--bind-ip" && ip == nullptr)
         {
-            allowed.insert(hash);
-        } 
-        else 
+            ip = value; // set ip before it's too late if it doesn't have the ip it should
+        }
+        else if (is_broker && !message && (option == "--message" || option == "--file")) // if there's no message, but we are trying to send something
         {
-            worker_hash = hash;
+            if (!load_message(option, value, message.emplace())) return 1; // and there is no message to load, try again
         }
     }
     // og password method: run the hash command, and then both broker and worker input that hash
@@ -355,41 +380,44 @@ int main(int argc, char* argv[])
         for (int i = first_hash; i < argc; i++)
         {
             uint32_t hash{};
-            if (!parse_hash(argv[i], hash)) 
+            if (!parse_hash(value, hash))
             {
-                cerr << "Expected exactly eight hexadecimal digits.\n";
+                cerr << "Expected exactly eight hexademical deigits. lock in\n";
                 return 1;
             }
-
-            if (is_broker) 
-            {
-                allowed.insert(hash);
-            }
-            else 
-            {
-                worker_hash = hash;
-            }
+            set_hash(hash);
+        }
+        else
+        {
+            return usage();
         }
     }
-
     
-    
-
     sockaddr_in endpoint{}; // declares an address structure for our ipv4 data, which is where we are going to store our address, 
     // so the user doesn't have to find their ip on the same computer running this code.
-    
     endpoint.sin_family = AF_INET; // configures that structure to use ipv4 specifically (sockaddr_in can do other things too)
     endpoint.sin_port = htons(50555); // htons turns a 16-bit local byte order into network byte order
-    if (is_broker && prompt_for_password) 
-    {
-    endpoint.sin_addr.s_addr = htonl(INADDR_ANY); // finds our ips
-    }
-    else if (::inet_pton(AF_INET, argv[2], &endpoint.sin_addr) != 1) 
+    endpoint.sin_addr.s_addr = htonl(INADDR_ANY);
+
+    if (ip != nullptr && ::inet_pton(AF_INET, ip, &endpoint.sin_addr) != 1)
     {
         cerr << "Expected a numeric IPv4 address.\n";
         return 1;
     }
- 
+
+    if (!has_password)
+    {
+        cout << "Shared password: " << flush;
+        string password;
+        if (!getline(cin, password) || password.empty())
+        {
+            cerr << "Enter a non-empty shared password.\n";
+            return 1;
+        }
+        set_hash(XXH32(password.data(), password.size(), 0));
+    }
+
+
 #ifdef _WIN32
     WSADATA data{};
     const int status = WSAStartup(MAKEWORD(2, 2), &data);
