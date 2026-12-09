@@ -9,6 +9,10 @@
 #include <optional>
 #include <string_view>
 #include <unordered_set>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <vector>
 
 #define XXH_INLINE_ALL
 #include "xxhash.h"
@@ -30,6 +34,8 @@ void close_socket(Socket sock) { ::closesocket(sock); }
 #include <sys/socket.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <poll.h>
+
 using Socket = int;
 constexpr Socket invalid_socket = -1;
 void close_socket(Socket sock) { ::close(sock); }
@@ -107,6 +113,7 @@ bool recv_exact(Socket sock, char* bytes, int remaining) {
 
 constexpr uint32_t max_message_bytes = 64 * 1024;
 constexpr int length_size = sizeof(uint32_t);
+constexpr string_view resend_suffix = " (RESEND)"; // message to add to the end of existing messages when they are resent, so we can see that the original attempt failed.
 
 bool load_message(string_view mode, const char* value, string& message) {
     if (mode == "--message") {
@@ -157,44 +164,50 @@ bool approve_worker(Socket worker, const HashSet& allowed) {
 
     return send_byte(worker, 'Y');
 }
+bool send_id(Socket sock, uint32_t id) // system for sending IDs that identify messages, so if a message doesn't send to one of the workers, it doesn't resend to EVERYONE
+{
+    const uint32_t wire_id = htonl(id);
+    return send_all(sock, reinterpret_cast<const char*>(&wire_id), sizeof(wire_id));
+}
 
+bool recv_id(Socket sock, uint32_t& id) // system for receiving IDs that identify messages, so if a message doesn't send to one of the workers, it doesn't resend to EVERYONE
+{
+    uint32_t wire_id{};
+    if (!recv_exact(sock, reinterpret_cast<char*>(&wire_id), sizeof(wire_id))) // if you didnt' receive what you were supposed to
+    {
+        return false;
+    }
+    id = ntohl(wire_id);
+    return true;
+}
 bool send_message(Socket sock, string_view message) {
     const uint32_t wire_size = htonl(static_cast<uint32_t>(message.size()));
     return send_all(sock, reinterpret_cast<const char*>(&wire_size), length_size)
         && send_all(sock, message.data(), static_cast<int>(message.size()));
 }
 
-bool recv_message(Socket sock, string& message) {
+bool recv_message(Socket sock, string& message) 
+{
     uint32_t wire_size{};
-    auto* length_bytes = reinterpret_cast<char*>(&wire_size);
-    if (!recv_exact(sock, length_bytes, 1)) {
-        cerr << "Could not read the command.\n";
-        return false;
-    }
-
-    // A framed length starts with a zero byte under the 64 KiB limit.
-    if (length_bytes[0] == 'P') {
-        message = "P";
-        return true;
-    }
-
-    if (!recv_exact(sock, length_bytes + 1, length_size - 1)) {
-        cerr << "Incomplete message length.\n";
+    if (!recv_exact(sock, reinterpret_cast<char*>(&wire_size), length_size)) 
+    {
         return false;
     }
 
     const uint32_t size = ntohl(wire_size);
-    if (size > max_message_bytes) {
-        cerr << "Message exceeds 64 KiB.\n";
+    if (size > max_message_bytes + resend_suffix.size()) 
+    {
+        cerr << "Message frame is too big. bigback message.\n";
         return false;
     }
 
     message.resize(size);
-    if (!recv_exact(sock, message.data(), static_cast<int>(size))) {
-        cerr << "Incomplete message body.\n";
-        return false;
-    }
-    return true;
+    return recv_exact(sock, message.data(), static_cast<int>(size));
+}
+
+bool send_frame(Socket sock, uint32_t id, string_view payload) // combines ID sending and Message sending into one function
+{
+    return send_id(sock, id) && send_message(sock, payload);
 }
 
 void print_broker_addresses(const in_addr& bound_ip) {
@@ -243,6 +256,106 @@ void print_broker_addresses(const in_addr& bound_ip) {
     }
 }
 
+enum class AckResult { received, timed_out, failed }; // class for handling results of ack pings
+
+AckResult wait_for_ack(Socket worker, uint32_t id,
+                       array<char, 1 + sizeof(uint32_t)>& ack, size_t& used)
+{
+    const auto deadline = chrono::steady_clock::now() + chrono::seconds(2); // makes sure that one worker doesn't hold up the program too long, by having a deadline
+
+    for (;;) {
+        const auto remaining = chrono::ceil<chrono::milliseconds>( // count down the deadline
+            deadline - chrono::steady_clock::now()).count();
+        if (remaining <= 0) return AckResult::timed_out; // enforce the deadline
+
+#ifdef _WIN32
+        WSAPOLLFD readable{worker, POLLRDNORM, 0};
+        const int ready = ::WSAPoll(&readable, 1, static_cast<int>(remaining));
+#else
+        pollfd readable{worker, POLLIN, 0};
+        const int ready = ::poll(&readable, 1, static_cast<int>(remaining));
+#endif
+
+        if (ready == 0) return AckResult::timed_out;
+        if (ready < 0) {
+            socket_error("poll");
+            return AckResult::failed;
+        }
+
+        const auto count = ::recv(worker, ack.data() + used,
+                                  static_cast<int>(ack.size() - used), 0);
+        if (count <= 0) return AckResult::failed;
+
+        used += static_cast<size_t>(count);
+        if (used < ack.size()) continue;
+
+        uint32_t wire_id{};
+        memcpy(&wire_id, ack.data() + 1, sizeof(wire_id));
+        const uint32_t ack_id = ntohl(wire_id);
+
+        if (ack[0] != 'A' || ack_id == 0 || ack_id > id) {
+            return AckResult::failed;
+        }
+
+        used = 0;
+        if (ack_id == id) return AckResult::received;
+
+        // An ACK for an earlier message can still be in the stream methinks
+    }
+}
+
+bool deliver_to_workers(const vector<Socket>& workers, uint32_t id,
+                        string_view payload)
+{
+    if (payload.size() > max_message_bytes) {
+        cerr << "Message exceeds 64 KiB.\n";
+        return false;
+    }
+
+    for (size_t i = 0; i < workers.size(); ++i) // catcher of failed message send attempts
+    { 
+        if (!send_frame(workers[i], id, payload)) {
+            cerr << "Could not send to worker " << i + 1 << ".\n";
+            return false;
+        }
+    }
+
+    constexpr int max_retries = 15;
+    for (size_t i = 0; i < workers.size(); ++i)
+    {
+        const Socket worker = workers[i];
+        array<char, 1 + sizeof(uint32_t)> ack{};
+        size_t used = 0;
+        auto result = wait_for_ack(worker, id, ack, used);
+
+        for (int retry = 0; result == AckResult::timed_out && retry < max_retries; ++retry) // retry until you have hit max retries
+        {
+            string retry_payload(payload);
+            retry_payload += resend_suffix; // add the signifying " (RESEND)" string defined earlier
+
+            cout << "Resending message " << id << " to worker " << i + 1 << endl;
+
+            if (!send_frame(worker, id, retry_payload)) 
+            {
+                result = AckResult::failed;
+                break;
+            }
+
+            result = wait_for_ack(worker, id, ack, used);
+        }
+
+        if (result != AckResult::received) // if we didn't receive an acknoledgement, say so
+        {
+            cerr << "Worker " << i + 1 << " did not acknowledge message " << id << endl;
+            return false;
+        }
+
+        // nothing went wrong! we got acknoledgement, so say so:
+        cout << "Worker " << i + 1 << " acknowledged message " << id << endl;
+    }
+
+    return true;
+}
 
 bool run_broker(Socket listener, const sockaddr* address, int length, const HashSet& allowed, const optional<string>& message, int worker_count, bool read_stdin) {
     if (::bind(listener, address, length) != 0) return socket_error("bind");
@@ -323,14 +436,40 @@ bool run_worker(Socket broker, const sockaddr* address, int length, uint32_t wor
     {
         return false;
     }
-    string message;
-    if (!recv_message(broker, message)) return false;
 
-    cout << "Worker received " << message.size() << " bytes:\n" << message << "\n";
+    uint32_t last_processed_id = 0;
 
-    if (!send_byte(broker, 'A')) return false;
-    cout << "Worker sent A (ACK)\n";
-    return true;
+    for (;;)
+    {
+        uint32_t id{};
+        string message;
+
+        if (!recv_id(broker, id) || !recv_message(broker, message)) // if we didn't get a message, failure
+        {
+            return false;
+        }
+
+        if (id == 0) // if the id isn't appended with it, the message is empty
+        {
+            return message.empty();
+        }
+
+        if (id > last_processed_id) // if we are moving in the positive id direction, it's not a resend.
+        {
+            cout << "Worker received message " << id << ":" << endl << message << endl;
+            last_processed_id = id; // keep moving
+        }
+        else // everything is normal
+        {
+            cout << "Worker received message " << id << " again (RESEND)" << endl;
+        }
+
+        if (!send_byte(broker, 'A') || !send_id(broker, id))
+        {
+            return false;
+        }
+    }
+
 }
 
 int main(int argc, char* argv[]) {
