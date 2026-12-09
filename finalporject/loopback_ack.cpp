@@ -548,7 +548,7 @@ int main(int argc, char* argv[]) {
             const char* end = count.data() + count.size();
             const auto parsed = from_chars(count.data(), end, worker_count);
 
-            if (parsed.ec != errc{} ||| parsed.ptr != end || worker_count < 1) {
+            if (parsed.ec != errc{} || parsed.ptr != end || worker_count < 1) {
                 cerr << "--workers flag requires a positive integer chud\n";
                 return 1;
             }
