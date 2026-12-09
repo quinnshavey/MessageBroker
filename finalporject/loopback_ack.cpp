@@ -1,25 +1,29 @@
 #include <cstdio>
 #include <iostream>
 #include <string>
+#include <fstream>
 #include <charconv>
 #include <cstdint>
 #include <iomanip>
+#include <optional>
 #include <string_view>
 #include <unordered_set>
 
 #define XXH_INLINE_ALL
 #include "xxhash.h"
 
-using namespace std;
-
 #ifdef _WIN32
-#include <wS2tcpip.h>
 #include <WinSock2.h>
+#include <WS2tcpip.h>
+#include <iphlpapi.h>
+#pragma comment(lib, "Iphlpapi.lib")
 #pragma comment(lib, "Ws2_32.lib")
 using Socket = SOCKET;
 constexpr Socket invalid_socket = INVALID_SOCKET;
 void close_socket(Socket sock) { ::closesocket(sock); }
 #else
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <csignal>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -30,12 +34,14 @@ constexpr Socket invalid_socket = -1;
 void close_socket(Socket sock) { ::close(sock); }
 #endif
 
+using namespace std;
+
 bool socket_error(const char* operation) {
 #ifdef _WIN32
 	const int code = ::WSAGetLastError();
 	cerr << operation << " failed, (winsock error " << code << ")\n";
 #else
-	Perror(operation);
+	perror(operation);
 #endif
 	return false;
 }
@@ -61,25 +67,222 @@ bool expect_byte(Socket sock, char expected) {
     return true;
 }
 
-bool run_broker(Socket listener, const sockaddr* address, int length) {
+using HashSet = std::unordered_set<uint32_t>;
+constexpr int hash_size = sizeof(uint32_t);
+
+// string view is a read_only string view that doesn't copy values
+bool parse_hash(string_view text, uint32_t& hash)
+{
+    // the hashed value should be 8 characters long
+    if (text.size() != 8) return false;
+    // stores the end point of the text
+    const char* end = text.data() + text.size();
+    const auto result = from_chars(text.data(), end, hash, 16);
+    return result.ec == errc{} && result.ptr == end;
+}
+
+bool send_all(Socket sock, const char* bytes, int remaining)
+{
+    while (remaining > 0)
+    {
+        const auto sent = send(sock, bytes, remaining, 0);
+        if (sent < 0) return socket_error("send"); // report that there was an erroring sending
+        if (sent == 0) return false; // send_all is done with nothing sent
+        bytes += sent;
+        remaining -= static_cast<int>(sent);
+    }
+    return true;
+}
+
+bool recv_exact(Socket sock, char* bytes, int remaining)
+{
+    while (remaining > 0)
+    {
+        const auto received = recv(sock, bytes, remaining, 0);
+        if (received < 0) return socket_error("recv"); // report that there was an erroring receiving
+        if (received == 0) return false; // recv_exact is done with nothing received
+        bytes += received;
+        remaining -= static_cast<int>(received);
+    }
+    return true;
+}
+
+constexpr uint32_t max_message_bytes = 64 * 1024;
+constexpr int length_size = sizeof(uint32_t);
+
+bool load_message(string_view mode, const char* value, string& message) {
+    if (mode == "--message") {
+        message = value;
+    } else if (mode == "--file") {
+        ifstream input(value, ios::binary);
+        if (!input) {
+            cerr << "Cannot open message file: " << value << endl;
+            return false;
+        }
+
+        message.resize(max_message_bytes + 1);
+        input.read(message.data(), static_cast<streamsize>(message.size()));
+        if (input.bad() || (input.fail() && !input.eof())) {
+            cerr << "Cannot read message file: " << value << endl;
+            return false;
+        }
+        message.resize(static_cast<size_t>(input.gcount()));
+    } else {
+        cerr << "Use --message or --file.\n";
+        return false;
+    }
+
+    if (message.size() > max_message_bytes) {
+        cerr << "Message exceeds 64 KiB.\n";
+        return false;
+    }
+
+    return true;
+}
+
+// approved workmen are not ashamed:
+bool approve_worker(Socket worker, const HashSet& allowed)
+{
+    uint32_t wire_hash{};
+    // reinterpret_cast changes how the compiler interprets an expression
+    if (!recv_exact(worker, reinterpret_cast<char*>(&wire_hash), hash_size))
+    {
+        cerr << "Could not read the full worker hash.\n";
+        return false;
+    }
+
+    if (allowed.count(ntohl(wire_hash)) == 0)
+    {
+        send_byte(worker, 'N');
+        cerr << "Worker hash rejected.\n";
+        return false;
+    }
+
+    return send_byte(worker, 'Y');
+}
+
+bool send_message(Socket sock, string_view message) {
+    const uint32_t wire_size = htonl(static_cast<uint32_t>(message.size()));
+    return send_all(sock, reinterpret_cast<const char*>(&wire_size), length_size)
+        && send_all(sock, message.data(), static_cast<int>(message.size()));
+}
+
+bool recv_message(Socket sock, string& message) {
+    uint32_t wire_size{};
+    auto* length_bytes = reinterpret_cast<char*>(&wire_size);
+    if (!recv_exact(sock, length_bytes, 1)) {
+        cerr << "Could not read the command.\n";
+        return false;
+    }
+
+    // A framed length starts with a zero byte under the 64 KiB limit.
+    if (length_bytes[0] == 'P') {
+        message = "P";
+        return true;
+    }
+
+    if (!recv_exact(sock, length_bytes + 1, length_size - 1)) {
+        cerr << "Incomplete message length.\n";
+        return false;
+    }
+
+    const uint32_t size = ntohl(wire_size);
+    if (size > max_message_bytes) {
+        cerr << "Message exceeds 64 KiB.\n";
+        return false;
+    }
+
+    message.resize(size);
+    if (!recv_exact(sock, message.data(), static_cast<int>(size))) {
+        cerr << "Incomplete message body.\n";
+        return false;
+    }
+    return true;
+}
+
+void print_broker_addresses(const in_addr& bound_ip) {
+    bool printed = false;
+
+    const auto print_ip = [&](const in_addr& ip) {
+        char text[INET_ADDRSTRLEN]{};
+        if (::inet_ntop(AF_INET, &ip, text, sizeof(text))) {
+            cout << "Worker IPv4: " << text << "\n";
+            printed = true;
+        }
+    };
+
+    if (bound_ip.s_addr != htonl(INADDR_ANY)) {
+        print_ip(bound_ip);
+        return;
+    }
+
+#ifdef _WIN32
+    PMIB_UNICASTIPADDRESS_TABLE table = nullptr;
+    if (::GetUnicastIpAddressTable(AF_INET, &table) == NO_ERROR) {
+        for (ULONG i = 0; i < table->NumEntries; ++i) {
+            const auto& row = table->Table[i];
+            const auto& ip = row.Address.Ipv4.sin_addr;
+            if (row.DadState == IpDadStatePreferred && (ntohl(ip.s_addr) >> 24) != 127) {
+                print_ip(ip);
+            }
+        }
+        ::FreeMibTable(table);
+    }
+#else
+    ifaddrs* interfaces = nullptr;
+    if (::getifaddrs(&interfaces) == 0) {
+        for (auto* iface = interfaces; iface; iface = iface->ifa_next) {
+            if (iface->ifa_addr && iface->ifa_addr->sa_family == AF_INET && (iface->ifa_flags & IFF_UP) && !(iface->ifa_flags & IFF_LOOPBACK)) {
+                const auto* address = reinterpret_cast<const sockaddr_in*>(iface->ifa_addr);
+                print_ip(address->sin_addr);
+            }
+        }
+        ::freeifaddrs(interfaces);
+    }
+#endif
+    
+    if (!printed) {
+        cout << "No LAN IPv4 address found. For a same-computer test, use 127.0.0.1\n";
+    }
+}
+
+
+bool run_broker(Socket listener, const sockaddr* address, int length,
+                const HashSet& allowed, const optional<string>& message)
+{
     if (::bind(listener, address, length) != 0) return socket_error("bind");
     if (::listen(listener, 1) != 0) return socket_error("listen");
+
+    const auto* ipv4 = reinterpret_cast<const sockaddr_in*>(address);
+    print_broker_addresses(ipv4->sin_addr);
 
     cout << "Broker waiting for a worker..." << endl;
     const Socket worker = ::accept(listener, nullptr, nullptr);
     if (worker == invalid_socket) return socket_error("accept");
 
-    const bool acknowledged = send_byte(worker, 'P') && expect_byte(worker, 'A');
+    const bool acknowledged = approve_worker(worker, allowed)
+                       && (message ? send_message(worker, *message) : send_byte(worker, 'P'))
+                       && expect_byte(worker, 'A');
     close_socket(worker);
     if (acknowledged) cout << "Broker received A (ACK)\n";
     return acknowledged;
 }
 
-bool run_worker(Socket broker, const sockaddr* address, int length) {
-    if (::connect(broker, address, length) != 0) return socket_error("connect");
+bool run_worker(Socket broker, const sockaddr* address, int length, uint32_t worker_hash) {
+    if (connect(broker, address, length) != 0) 
+    {
+    return socket_error("connect");
+    }
+    // Offer the hash before waiting for the broker to send a command.
+    const uint32_t wire_hash = htonl(worker_hash); // htonl turns a 32-bit local byte order for an unsigned local int into network byte order
+    if (!send_all(broker, reinterpret_cast<const char*>(&wire_hash), hash_size) || !expect_byte(broker, 'Y')) 
+    {
+        return false;
+    }
+    string message;
+    if (!recv_message(broker, message)) return false;
 
-    if (!expect_byte(broker, 'P')) return false;
-    cout << "Worker received P\n";
+    cout << "Worker received " << message.size() << " bytes:\n" << message << "\n";
 
     if (!send_byte(broker, 'A')) return false;
     cout << "Worker sent A (ACK)\n";
@@ -89,50 +292,118 @@ bool run_worker(Socket broker, const sockaddr* address, int length) {
 int main(int argc, char* argv[])
 {
     const string_view role = argc >= 2 ? argv[1] : "";
-    if (role == "hash" && argc == 3) {
+    if (role == "hash" && argc == 3)
+    {
 		const string_view token = argv[2];
 		const auto hash = XXH32(token.data(), token.size(), 0);
 		cout << hex << setfill('0') << setw(8) << hash << endl;
         return 0;
     }
+    const bool is_broker = role == "broker";
+    const bool is_worker = role == "worker";
 
-    const bool is_broker = role == "broker" && argc >= 4;
-	const bool is_worker = role == "worker" && argc == 4;
-
-    if (!is_broker && !is_worker) {
+    const auto usage = [] // essentially a help command for usage of the program, output when things aren't used correctly
+    {
         cerr << "Usage:\n"
-             << " loopback_ack hash (string to be hashed)\n"
-             << " loopback_ack broker <ip-to-be-bound> <hash> [<other-hashs>...]\n"
-             << " loopback_ack worker <broker-ip> <worker-hash>\n";
+             << " loopback_ack hash <text>\n"
+             << " loopback_ack broker [password] [--bind-ip <ipv4>]\n"
+             << "     [--message <text> | --file <path>] [--hash <hex> ...]\n"
+             << " loopback_ack worker <broker-ip> [password | --hash <hex>]\n";
         return 1;
-	}
+    };
+
+    if (!is_broker && (!is_worker || argc < 3)) return usage(); // if used incorrectly, show them how to use it
+ 
+    // the worker's first argument is the broker IP
+    // the broker only gets an IP if you specify --bind-ip, otherwise it just works on all open ports, which are printed so the worker is able to be set up through one of those ports
+    const char* ip = is_worker ? argv[2] : nullptr; // if its a worker, use the ip passed to it for ip, otherwise null
+    int next = is_worker ? 3 : 2; // keep working through arguments of terminal command, next on 3 if its a worker, or 2 if its not
 
     HashSet allowed;
     uint32_t worker_hash{};
-    for (int i = 3; i < argc; i++) {
-        uint32_t hash{};
-        if (!parse_hash(argv[i], hash)) {
-            cerr << "Expected exactly eight hexadecimals and received not that amount\n";
-            return 1;
-        }
+    bool has_password = false;
+    optional<string> message;
 
-        if (is_broker) {
+    const auto set_hash = [&](uint32_t hash)
+    {
+        //assign hashes appropriately based on role
+        if (is_broker)
+        {
             allowed.insert(hash);
-
         }
-        else {
+        else
+        {
             worker_hash = hash;
         }
+        has_password = true;
+    };
+
+    if (next < argc && string_view(argv[next]).substr(0,2) != "--") //processes command
+    {
+        const string_view password = argv[next++];
+        if (password.empty())
+        {
+            cerr << "Empty a non-empty shared password.\n";
+            return 1;
+        }
+        set_hash(XXH32(password.data(), password.size(), 0));
     }
 
-    sockaddr_in endpoint{};
-    endpoint.sin_family = AF_INET;
-    endpoint.sin_port = htons(50555);
-    if (::inet_pton(AF_INET, argv[2], &endpoint.sin_addr) != 1) {
-        cerr << "Expected a numeric IPv$ address\n";
+    while (next < argc)
+    {
+        const string_view option = argv[next++];
+        if (next == argc) return usage();
+        const char* value = argv[next++];
+
+        if (is_broker && option == "--bind-ip" && ip == nullptr)
+        {
+            ip = value; // set ip before it's too late if it doesn't have the ip it should
+        }
+        else if (is_broker && !message && (option == "--message" || option == "--file")) // if there's no message, but we are trying to send something
+        {
+            if (!load_message(option, value, message.emplace())) return 1; // and there is no message to load, try again
+        }
+        else if (option == "--hash" && (is_broker || !has_password))
+        {
+            uint32_t hash{};
+            if (!parse_hash(value, hash))
+            {
+                cerr << "Expected exactly eight hexademical deigits. lock in\n";
+                return 1;
+            }
+            set_hash(hash);
+        }
+        else
+        {
+            return usage();
+        }
+    }
+    
+    sockaddr_in endpoint{}; // declares an address structure for our ipv4 data, which is where we are going to store our address, 
+    // so the user doesn't have to find their ip on the same computer running this code.
+    endpoint.sin_family = AF_INET; // configures that structure to use ipv4 specifically (sockaddr_in can do other things too)
+    endpoint.sin_port = htons(50555); // htons turns a 16-bit local byte order into network byte order
+    endpoint.sin_addr.s_addr = htonl(INADDR_ANY);
+
+    if (ip != nullptr && ::inet_pton(AF_INET, ip, &endpoint.sin_addr) != 1)
+    {
+        cerr << "Expected a numeric IPv4 address.\n";
         return 1;
     }
- 
+
+    if (!has_password)
+    {
+        cout << "Shared password: " << flush;
+        string password;
+        if (!getline(cin, password) || password.empty())
+        {
+            cerr << "Enter a non-empty shared password.\n";
+            return 1;
+        }
+        set_hash(XXH32(password.data(), password.size(), 0));
+    }
+
+
 #ifdef _WIN32
     WSADATA data{};
     const int status = WSAStartup(MAKEWORD(2, 2), &data);
@@ -155,7 +426,11 @@ int main(int argc, char* argv[])
         socket_error("socket");
     }
     else {
-        ok = role == "broker" ? run_broker(sock, address, length) : run_worker(sock, address, length);
+        if (role == "broker") {
+            ok = run_broker(sock, address, length, allowed, message);
+        } else {
+            ok = run_worker(sock, address, length, worker_hash);
+        }
         close_socket(sock);
     }
 #ifdef _WIN32
@@ -163,4 +438,3 @@ int main(int argc, char* argv[])
 #endif
     return ok ? 0 : 1;
 }
-
