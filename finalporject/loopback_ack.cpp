@@ -1,3 +1,4 @@
+#include <cstddef>
 #include <cstdio>
 #include <iostream>
 #include <string>
@@ -71,8 +72,7 @@ using HashSet = std::unordered_set<uint32_t>;
 constexpr int hash_size = sizeof(uint32_t);
 
 // string view is a read_only string view that doesn't copy values
-bool parse_hash(string_view text, uint32_t& hash)
-{
+bool parse_hash(string_view text, uint32_t& hash) {
     // the hashed value should be 8 characters long
     if (text.size() != 8) return false;
     // stores the end point of the text
@@ -81,8 +81,7 @@ bool parse_hash(string_view text, uint32_t& hash)
     return result.ec == errc{} && result.ptr == end;
 }
 
-bool send_all(Socket sock, const char* bytes, int remaining)
-{
+bool send_all(Socket sock, const char* bytes, int remaining) {
     while (remaining > 0)
     {
         const auto sent = send(sock, bytes, remaining, 0);
@@ -94,8 +93,7 @@ bool send_all(Socket sock, const char* bytes, int remaining)
     return true;
 }
 
-bool recv_exact(Socket sock, char* bytes, int remaining)
-{
+bool recv_exact(Socket sock, char* bytes, int remaining) {
     while (remaining > 0)
     {
         const auto received = recv(sock, bytes, remaining, 0);
@@ -141,8 +139,7 @@ bool load_message(string_view mode, const char* value, string& message) {
 }
 
 // approved workmen are not ashamed:
-bool approve_worker(Socket worker, const HashSet& allowed)
-{
+bool approve_worker(Socket worker, const HashSet& allowed) {
     uint32_t wire_hash{};
     // reinterpret_cast changes how the compiler interprets an expression
     if (!recv_exact(worker, reinterpret_cast<char*>(&wire_hash), hash_size))
@@ -247,25 +244,72 @@ void print_broker_addresses(const in_addr& bound_ip) {
 }
 
 
-bool run_broker(Socket listener, const sockaddr* address, int length,
-                const HashSet& allowed, const optional<string>& message)
-{
+bool run_broker(Socket listener, const sockaddr* address, int length, const HashSet& allowed, const optional<string>& message, int worker_count, bool read_stdin) {
     if (::bind(listener, address, length) != 0) return socket_error("bind");
     if (::listen(listener, 1) != 0) return socket_error("listen");
 
     const auto* ipv4 = reinterpret_cast<const sockaddr_in*>(address);
     print_broker_addresses(ipv4->sin_addr);
 
-    cout << "Broker waiting for a worker..." << endl;
-    const Socket worker = ::accept(listener, nullptr, nullptr);
-    if (worker == invalid_socket) return socket_error("accept");
+    vector<Socket> workers;
+    cout << "Broker waiting for " << worker_count << " worker(s)..." << endl;
 
-    const bool acknowledged = approve_worker(worker, allowed)
-                       && (message ? send_message(worker, *message) : send_byte(worker, 'P'))
-                       && expect_byte(worker, 'A');
-    close_socket(worker);
-    if (acknowledged) cout << "Broker received A (ACK)\n";
-    return acknowledged;
+    bool ok = true;
+
+    while (workers.size() < static_cast<size_t>(worker_count)) {
+        const Socket worker = ::accept(listener, nullptr, nullptr);
+
+        if (worker == invalid_socket)  {
+            ok = socket_error("accept");
+            break;
+        }
+
+        if (!approve_worker(worker, allowed)) {
+            close_socket(worker);
+            continue;
+        }
+
+        workers.push_back(worker);
+        cout << "Approved worker number " << workers.size() << endl;
+
+    }
+    
+    uint32_t id = 1;
+    
+    if (ok && (message || !read_stdin)) {
+        const string_view first_message = message ? string_view(*message) : "P";
+        ok = deliver_to_workers(workers, id++, first_message);
+    }
+
+
+    string line;
+
+    if (ok && read_stdin) {
+        cout << "Enter one message per line, End input to quit." << endl;
+    }
+
+    while (ok && read_stdin && getline(cin, line)) {
+        if (id == 0) {
+            cerr << "Ran out of message IDs\n";
+            ok = false;
+            break;
+        }
+        ok = deliver_to_workers(workers, id++, line);
+    }
+
+    if (read_stdin && cin.bad()) ok = false;
+
+    bool finished = ok;
+
+    for (const Socket worker : workers) {
+        if (ok && !send_frame(worker, 0, "")) {
+            cerr << "Could not finish worker session\n";
+            finished = false;
+        }
+        close_socket(worker);
+    }
+
+    return finished;
 }
 
 bool run_worker(Socket broker, const sockaddr* address, int length, uint32_t worker_hash) {
@@ -289,8 +333,7 @@ bool run_worker(Socket broker, const sockaddr* address, int length, uint32_t wor
     return true;
 }
 
-int main(int argc, char* argv[])
-{
+int main(int argc, char* argv[]) {
     const string_view role = argc >= 2 ? argv[1] : "";
     if (role == "hash" && argc == 3)
     {
@@ -323,6 +366,8 @@ int main(int argc, char* argv[])
     uint32_t worker_hash{};
     bool has_password = false;
     optional<string> message;
+    int worker_count = 1;
+    bool read_stdin = false;
 
     const auto set_hash = [&](uint32_t hash)
     {
@@ -352,10 +397,24 @@ int main(int argc, char* argv[])
     while (next < argc)
     {
         const string_view option = argv[next++];
+        if (is_broker && option == "--stdin") {
+            read_stdin = true;
+            continue;
+        }
         if (next == argc) return usage();
         const char* value = argv[next++];
 
-        if (is_broker && option == "--bind-ip" && ip == nullptr)
+        if (is_broker && option == "--workers") {
+            const string_view count = value;
+            const char* end = count.data() + count.size();
+            const auto parsed = from_chars(count.data(), end, worker_count);
+
+            if (parsed.ec != errc{} ||| parsed.ptr != end || worker_count < 1) {
+                cerr << "--workers flag requires a positive integer chud\n";
+                return 1;
+            }
+        }
+        else if (is_broker && option == "--bind-ip" && ip == nullptr)
         {
             ip = value; // set ip before it's too late if it doesn't have the ip it should
         }
@@ -427,7 +486,7 @@ int main(int argc, char* argv[])
     }
     else {
         if (role == "broker") {
-            ok = run_broker(sock, address, length, allowed, message);
+            ok = run_broker(sock, address, length, allowed, message, worker_count, read_stdin);
         } else {
             ok = run_worker(sock, address, length, worker_hash);
         }
